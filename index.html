@@ -44,6 +44,7 @@
             color: #94a3b8;
             margin-bottom: 2.5rem;
             min-height: 40px;
+            line-height: 1.4;
         }
 
         .power-btn {
@@ -70,7 +71,6 @@
             box-shadow: 0 0 25px #f59e0b, 0 0 0 4px #fbbf24;
         }
 
-        /* Crucial: We keep the video physically on the page but hide it from the user */
         #dummy-video {
             position: absolute;
             width: 1px;
@@ -89,7 +89,7 @@
         <button class="power-btn" id="flashlightBtn">⚡</button>
     </div>
 
-    <!-- Invisible video element to satisfy iOS/Android stream active state -->
+    <!-- Invisible video element required for Android/Chrome hardware state -->
     <video id="dummy-video" autoplay playsinline muted></video>
 
     <script>
@@ -103,50 +103,91 @@
 
         async function initCamera() {
             try {
-                // Request rear camera explicitly
-                stream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: { exact: 'environment' } }
+                statusText.textContent = "Requesting initial camera permission...";
+                
+                // 1. Get temporary camera stream to unlock device labels/IDs
+                let tempStream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment' }
                 });
-            } catch (err) {
-                try {
-                    // Fallback to any camera if strict rear camera fails
-                    stream = await navigator.mediaDevices.getUserMedia({ video: true });
-                } catch (fallbackErr) {
-                    statusText.textContent = "Error: Camera permission is required.";
-                    return false;
+
+                // 2. Enumerate all available cameras on this phone
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const videoDevices = devices.filter(d => d.kind === 'videoinput');
+
+                // Shut down temporary stream to free up the hardware for probing
+                tempStream.getTracks().forEach(t => t.stop());
+
+                statusText.textContent = "Scanning camera lenses for flashlight support...";
+                
+                // 3. Probe each back camera individually to locate the physical flash
+                for (const device of videoDevices) {
+                    try {
+                        const testStream = await navigator.mediaDevices.getUserMedia({
+                            video: { deviceId: { exact: device.deviceId } }
+                        });
+                        const testTrack = testStream.getVideoTracks()[0];
+
+                        // Quirk fix: wait a fraction of a second for track hardware to initialize
+                        await new Promise(resolve => setTimeout(resolve, 250));
+
+                        const capabilities = testTrack.getCapabilities();
+
+                        if (capabilities && capabilities.torch) {
+                            // Success! We found the camera bound to the flashlight
+                            stream = testStream;
+                            track = testTrack;
+                            statusText.textContent = `Connected to: ${device.label || 'Main Camera'}`;
+                            break; 
+                        } else {
+                            // This lens doesn't have a flash. Stop it and move to the next.
+                            testTrack.stop();
+                        }
+                    } catch (e) {
+                        console.warn(`Skipping device: ${device.label}`, e);
+                    }
                 }
-            }
 
-            // Bind the stream to the invisible video element and play it
-            videoElement.srcObject = stream;
-            try {
-                await videoElement.play(); // Triggers hardware engagement on iOS
-            } catch (e) {
-                console.log("Video play interrupted/not needed:", e);
-            }
+                // 4. Fallback: If no device explicitly advertised 'torch', use the default rear camera
+                if (!track) {
+                    statusText.textContent = "No explicit flashlight detected. Trying default camera...";
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: 'environment' }
+                    });
+                    track = stream.getVideoTracks()[0];
+                }
 
-            track = stream.getVideoTracks()[0];
-            return true;
+                // 5. Connect stream to the invisible video player and start playing
+                videoElement.srcObject = stream;
+                await videoElement.play();
+
+                // Wait 250ms for hardware to stabilize
+                await new Promise(resolve => setTimeout(resolve, 250));
+                return true;
+
+            } catch (err) {
+                statusText.textContent = "Error: Camera permission denied or device busy. Make sure other camera apps are closed!";
+                console.error(err);
+                return false;
+            }
         }
 
         btn.addEventListener('click', async () => {
             if (!stream) {
-                statusText.textContent = "Requesting permission...";
                 const success = await initCamera();
                 if (!success) return;
             }
 
-            // Query device capabilities
+            // Quick check to see if we actually have torch capabilities
             const capabilities = track.getCapabilities();
             if (!capabilities.torch) {
-                statusText.textContent = "Sorry, this device/browser doesn't support web flashlight controls.";
+                statusText.textContent = "This lens doesn't support a web flashlight. Try closing other camera apps.";
                 return;
             }
 
             try {
                 isOn = !isOn;
                 
-                // Set the torch on the active track
+                // Apply the torch constraint directly to the active video track
                 await track.applyConstraints({
                     advanced: [{ torch: isOn }]
                 });
@@ -161,11 +202,12 @@
                     document.body.style.backgroundColor = "#0f172a";
                 }
             } catch (error) {
-                statusText.textContent = "Error: " + error.message;
+                statusText.textContent = "Failed to toggle flashlight: " + error.message;
+                console.error(error);
             }
         });
 
-        // Clean up resources if they leave the page
+        // Make sure we stop the camera if the user leaves the tab
         window.addEventListener('beforeunload', () => {
             if (track) track.stop();
         });
